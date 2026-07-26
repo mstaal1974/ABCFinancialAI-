@@ -361,30 +361,73 @@ const ACTUALS_FY26 = {
 };
 
 // ─── Xero P&L actuals override helpers ────────────────────────────────────────
-// When the user uploads a Xero P&L XLSX, `xeroActuals` overrides the hardcoded
-// ACTUALS_FY26 / REVENUE_ACTUALS_FY26 / ACTUALS_FY26_MKS values. Shape:
-//   { costs: { [account]: { [mk]: number } },
-//     revenue: { [mk]: number },
-//     actualMks: ["Jul","Aug",...], cutoffMk: "Apr",
-//     fileName, uploadedAt, unmatched: [{ name, values }] }
-function getActualCost(account, mk, xeroActuals) {
-  const v = xeroActuals?.costs?.[account]?.[mk];
+// When the user uploads Xero P&L XLSX exports, `xeroActuals` overrides the
+// hardcoded ACTUALS_FY26 / REVENUE_ACTUALS_FY26 / ACTUALS_FY26_MKS values.
+//
+// STORE SHAPE (v2 — year-aware, multi-file):
+//   { v: 2,
+//     contributions: [ { id, fileName, uploadedAt, period, months: ["2025-08",…],
+//                        costsByYm: { [ym]: { [account]: number } },
+//                        revenueByYm: { [ym]: number }, unmatched: [{name,values}] } ],
+//     resolutions: { [ym]: fileId },     // when >1 file covers a month, which wins
+//     byFy: { FY26: { costs, revenue, actualMks, cutoffMk }, FY25: {…}, … },
+//     files: [ { id, fileName, uploadedAt, period, fys, months } ],
+//     // back-compat FY26 mirror so all pre-existing consumers keep working:
+//     costs, revenue, actualMks, cutoffMk, unmatched, fileName, uploadedAt }
+//
+// A "ym" is a calendar month key "YYYY-MM" (year-aware, so Jul 2025 ≠ Jul 2026).
+// This is what lets three files from different financial years land in their own
+// periods instead of collapsing onto a single month-of-year bucket.
+//
+// The FY-agnostic accessors below (getActualCost/…, no fy arg) always read the
+// FY26 slice — that preserves the behaviour every existing caller relies on. The
+// *Fy variants take an explicit financial year and read byFy[fy]. Legacy v1
+// stores (top-level costs/revenue, no byFy) resolve as the FY26 slice too.
+
+// Resolve the per-FY actuals slice, tolerating both v2 (byFy) and legacy v1 stores.
+function _fyStore(xa, fy) {
+  if (!xa) return null;
+  if (xa.byFy?.[fy]) return xa.byFy[fy];
+  // Legacy v1: top-level costs/revenue represent FY26.
+  if (fy === "FY26" && (xa.costs || xa.revenue || xa.actualMks)) {
+    return { costs: xa.costs || {}, revenue: xa.revenue || {}, actualMks: xa.actualMks || [], cutoffMk: xa.cutoffMk || null };
+  }
+  return null;
+}
+function getActualCostFy(account, mk, fy, xa) {
+  const v = _fyStore(xa, fy)?.costs?.[account]?.[mk];
   if (v !== undefined && v !== null) return v;
-  return ACTUALS_FY26[account]?.[mk] ?? null;
+  // No upload at all → built-in FY26 placeholder. An upload that simply has no
+  // data for this FY/account returns null (never the placeholder).
+  if (!xa && fy === "FY26") return ACTUALS_FY26[account]?.[mk] ?? null;
+  return null;
 }
-function getActualRevenue(mk, xeroActuals) {
-  const v = xeroActuals?.revenue?.[mk];
+function getActualRevenueFy(mk, fy, xa) {
+  const v = _fyStore(xa, fy)?.revenue?.[mk];
   if (v !== undefined && v !== null) return v;
-  // REVENUE_ACTUALS_FY26 is defined later in the file but referenced at call time
-  return (typeof REVENUE_ACTUALS_FY26 !== "undefined" ? REVENUE_ACTUALS_FY26[mk] : null) ?? null;
+  if (!xa && fy === "FY26") {
+    // REVENUE_ACTUALS_FY26 is defined later in the file but referenced at call time
+    return (typeof REVENUE_ACTUALS_FY26 !== "undefined" ? REVENUE_ACTUALS_FY26[mk] : null) ?? null;
+  }
+  return null;
 }
-function getActualMksSet(xeroActuals) {
-  if (xeroActuals?.actualMks?.length) return new Set(xeroActuals.actualMks);
-  return ACTUALS_FY26_MKS;
+function getActualMksSetFy(fy, xa) {
+  const a = _fyStore(xa, fy)?.actualMks;
+  if (a?.length) return new Set(a);
+  if (!xa && fy === "FY26") return ACTUALS_FY26_MKS; // no upload → built-in placeholder
+  return new Set();
 }
-function getActualsCutoffMk(xeroActuals) {
-  return xeroActuals?.cutoffMk || ACTUALS_CUTOFF_MK;
+function getActualsCutoffMkFy(fy, xa) {
+  const c = _fyStore(xa, fy)?.cutoffMk;
+  if (c) return c;
+  return (!xa && fy === "FY26") ? ACTUALS_CUTOFF_MK : null;
 }
+
+// FY-agnostic wrappers (FY26) — every pre-existing caller uses these unchanged.
+function getActualCost(account, mk, xeroActuals)   { return getActualCostFy(account, mk, "FY26", xeroActuals); }
+function getActualRevenue(mk, xeroActuals)          { return getActualRevenueFy(mk, "FY26", xeroActuals); }
+function getActualMksSet(xeroActuals)               { return getActualMksSetFy("FY26", xeroActuals); }
+function getActualsCutoffMk(xeroActuals)            { return getActualsCutoffMkFy("FY26", xeroActuals) || ACTUALS_CUTOFF_MK; }
 
 
 // ─── 3-YEAR MONTH SCHEDULE (FY26 + FY27 + FY28) ──────────────────────────────
@@ -7947,7 +7990,37 @@ function _detectMonthCell(cell) {
 }
 const _FY_ORDER = ["Jul","Aug","Sep","Oct","Nov","Dec","Jan","Feb","Mar","Apr","May","Jun"];
 
-// Parse a Xero P&L XLSX workbook into { costs, revenue, actualMks, cutoffMk, unmatched }
+// ── Year-aware month helpers ─────────────────────────────────────────────────
+// A "ym" is a calendar month key "YYYY-MM" — year-aware, so Jul 2025 and Jul 2026
+// are distinct. This is what lets multiple files from different financial years
+// coexist instead of collapsing every "July" onto one bucket.
+function _mkToMonthIndex(mk) { return _MK_ORDER_ALL.indexOf(mk) + 1; } // 1..12
+function _ymOf(mk, year) { return `${year}-${String(_mkToMonthIndex(mk)).padStart(2, "0")}`; }
+function _ymToFyMk(ym) {
+  const y = Number(ym.slice(0, 4)); const m = Number(ym.slice(5, 7));
+  const mk = _MK_ORDER_ALL[m - 1];
+  const fyEnd = m >= 7 ? y + 1 : y;               // AU FY runs Jul→Jun, labelled by end year
+  return { fy: `FY${String(fyEnd).slice(-2)}`, mk, year: y, monthIndex: m };
+}
+function _ymLabel(ym) { const m = Number(ym.slice(5, 7)); return `${_MK_ORDER_ALL[m - 1]} ${ym.slice(0, 4)}`; }
+function _fyLabelFull(fy) {
+  const endYear = 2000 + Number(fy.slice(2));
+  return `FY ${endYear - 1}–${String(endYear).slice(-2)}`;
+}
+// The 12 month slots for any FY, in Jul→Jun order (mirrors MONTH_SCHEDULE shape).
+function monthsForFy(fy) {
+  const endYear = 2000 + Number(fy.slice(2)); const startYear = endYear - 1;
+  return _FY_ORDER.map(mk => {
+    const calYear = ["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk) ? startYear : endYear;
+    return { label: `${mk}-${String(calYear).slice(2)}`, mk, calYear, fy };
+  });
+}
+// Default calendar year for a bare month header with no year (assume FY26 — this
+// preserves the original single-file behaviour for exports that omit the year).
+function _defaultYearFor(mk) { return ["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk) ? 2025 : 2026; }
+
+// Parse a Xero P&L XLSX into ONE file's contribution:
+//   { period, months:[ym], costsByYm:{ym:{account:val}}, revenueByYm:{ym:val}, unmatched }
 async function parseXeroPnLXlsx(arrayBuffer) {
   if (typeof XLSX === "undefined") throw new Error("XLSX library not available — check your internet connection and reload.");
   const wb = XLSX.read(new Uint8Array(arrayBuffer), { type: "array" });
@@ -7956,27 +8029,31 @@ async function parseXeroPnLXlsx(arrayBuffer) {
   if (!rows.length) throw new Error("Workbook is empty.");
 
   // Find the header row: scan the first 30 rows for one with ≥2 month-shaped cells.
+  // Each detected column carries its own year, so "Jul 2025" and "Jul 2026" stay apart.
   let headerIdx = -1;
-  let monthCols = [];
+  let monthCols = [];   // [{ idx, mk, ym }]
+  let period = "";
   for (let i = 0; i < Math.min(rows.length, 30); i++) {
     const r = rows[i] || [];
+    const first = r.find(c => typeof c === "string" && c.trim());
+    if (first && !period && /for the period|^\s*period\b/i.test(first) && /\d{4}/.test(first)) period = first.trim();
     const detected = r.map((c, idx) => {
       const d = _detectMonthCell(c);
       return d ? { idx, mk: d.mk, year: d.year } : null;
     }).filter(Boolean);
     if (detected.length >= 2) {
       headerIdx = i;
-      monthCols = detected;
+      monthCols = detected.map(d => ({ idx: d.idx, mk: d.mk, ym: _ymOf(d.mk, d.year ?? _defaultYearFor(d.mk)) }));
       break;
     }
   }
   if (headerIdx === -1) throw new Error("Could not find a month header row. Expected cells like 'Jul 2025', 'Jul-25', or 'July 2025'.");
 
-  const costs = {};
-  const revenue = {};
+  const costsByYm = {};
+  const revenueByYm = {};
   const unmatched = [];
   let inIncome = false;
-  const incomeAccumulator = {};
+  const incomeAcc = {};   // ym → accumulated income (fallback when there is no Total Income row)
 
   for (let i = headerIdx + 1; i < rows.length; i++) {
     const r = rows[i] || [];
@@ -7993,7 +8070,7 @@ async function parseXeroPnLXlsx(arrayBuffer) {
     if (REVENUE_ROW_ALIASES.some(a => lower === a || lower.startsWith(a))) {
       monthCols.forEach(mc => {
         const v = Number(r[mc.idx]);
-        if (!isNaN(v) && v !== 0) revenue[mc.mk] = v;
+        if (!isNaN(v) && v !== 0) revenueByYm[mc.ym] = v;
       });
       inIncome = false; continue;
     }
@@ -8005,14 +8082,14 @@ async function parseXeroPnLXlsx(arrayBuffer) {
     if (/^total\b/i.test(label)) { inIncome = false; continue; }
 
     // Capture month values for this row
-    const rowVals = {};
+    const rowVals = {};   // ym → number
     let hasAny = false;
     monthCols.forEach(mc => {
       const cell = r[mc.idx];
       if (cell == null || cell === "") return;
       const v = Number(cell);
       if (!isNaN(v)) {
-        rowVals[mc.mk] = v;
+        rowVals[mc.ym] = v;
         if (v !== 0) hasAny = true;
       }
     });
@@ -8020,15 +8097,15 @@ async function parseXeroPnLXlsx(arrayBuffer) {
 
     if (inIncome) {
       monthCols.forEach(mc => {
-        incomeAccumulator[mc.mk] = (incomeAccumulator[mc.mk] || 0) + (rowVals[mc.mk] || 0);
+        incomeAcc[mc.ym] = (incomeAcc[mc.ym] || 0) + (rowVals[mc.ym] || 0);
       });
     } else {
       const canonical = _matchAccountName(label);
       if (canonical) {
-        if (!costs[canonical]) costs[canonical] = {};
         monthCols.forEach(mc => {
-          if (rowVals[mc.mk] !== undefined) {
-            costs[canonical][mc.mk] = (costs[canonical][mc.mk] || 0) + rowVals[mc.mk];
+          if (rowVals[mc.ym] !== undefined) {
+            const bucket = (costsByYm[mc.ym] ||= {});
+            bucket[canonical] = (bucket[canonical] || 0) + rowVals[mc.ym];
           }
         });
       } else if (hasAny) {
@@ -8037,22 +8114,93 @@ async function parseXeroPnLXlsx(arrayBuffer) {
     }
   }
 
-  // Fallback: no explicit Total Income row → use the accumulator.
-  if (Object.keys(revenue).length === 0 && Object.keys(incomeAccumulator).length > 0) {
-    Object.assign(revenue, incomeAccumulator);
-  }
+  // Fallback: no explicit Total Income row → use the per-month accumulator.
+  Object.entries(incomeAcc).forEach(([ym, v]) => { if (revenueByYm[ym] === undefined && v) revenueByYm[ym] = v; });
 
-  // Determine which months have any actual data
-  const seen = new Set();
-  Object.values(costs).forEach(obj => Object.keys(obj).forEach(mk => seen.add(mk)));
-  Object.keys(revenue).forEach(mk => seen.add(mk));
-  const actualMks = _FY_ORDER.filter(mk => seen.has(mk));
-  const cutoffMk = actualMks.length ? actualMks[actualMks.length - 1] : null;
-
-  if (Object.keys(costs).length === 0 && Object.keys(revenue).length === 0) {
+  const months = [...new Set([...Object.keys(costsByYm), ...Object.keys(revenueByYm)])].sort();
+  if (!months.length) {
     throw new Error("No account data could be extracted. Confirm this is a Xero Profit & Loss export with months across columns.");
   }
-  return { costs, revenue, actualMks, cutoffMk, unmatched, monthCols };
+  return { period, months, costsByYm, revenueByYm, unmatched };
+}
+
+// ── Multi-file merge + conflict resolution ───────────────────────────────────
+// A month "fingerprint" summarises a file's figures for one calendar month, so we
+// can tell whether two files genuinely disagree about that month (a real conflict)
+// versus carrying identical numbers (safe to auto-merge).
+function _ymFingerprint(c, ym) {
+  const costs = c.costsByYm?.[ym] || {};
+  const cstr = Object.keys(costs).sort().map(k => `${k}=${Math.round(costs[k])}`).join("|");
+  const rev = c.revenueByYm?.[ym];
+  return `R${rev === undefined ? "" : Math.round(rev)}#${cstr}`;
+}
+function ymTotals(c, ym) {
+  const costs = c.costsByYm?.[ym] || {};
+  const cost = Object.values(costs).reduce((s, v) => s + v, 0);
+  return { cost, revenue: c.revenueByYm?.[ym] || 0 };
+}
+// Months in `incoming` that another already-loaded file also covers with DIFFERENT
+// figures → the user is asked which file is the truth for that month.
+function detectYmConflicts(incoming, existingContribs) {
+  const conflicts = [];
+  incoming.months.forEach(ym => {
+    const others = existingContribs.filter(c => c.months.includes(ym));
+    if (!others.length) return;
+    const fp = _ymFingerprint(incoming, ym);
+    const differing = others.filter(o => _ymFingerprint(o, ym) !== fp);
+    if (differing.length) conflicts.push({ ym, incomingId: incoming.id, otherIds: differing.map(o => o.id) });
+  });
+  return conflicts;
+}
+// Normalise any stored actuals (legacy v1 or v2) into a contributions array.
+function contributionsOf(xa) {
+  if (!xa) return [];
+  if (xa.v === 2 && Array.isArray(xa.contributions)) return xa.contributions;
+  // Legacy v1: top-level costs/revenue are FY26, keyed by bare month → assume FY26 calendar.
+  const costsByYm = {}, revenueByYm = {}, months = new Set();
+  const ymFor = mk => _ymOf(mk, _defaultYearFor(mk));
+  Object.entries(xa.costs || {}).forEach(([acc, mo]) => Object.entries(mo).forEach(([mk, val]) => {
+    const ym = ymFor(mk); (costsByYm[ym] ||= {})[acc] = val; months.add(ym);
+  }));
+  Object.entries(xa.revenue || {}).forEach(([mk, val]) => { const ym = ymFor(mk); revenueByYm[ym] = val; months.add(ym); });
+  return [{ id: "legacy", fileName: xa.fileName || "Previous upload", uploadedAt: xa.uploadedAt || null,
+            period: xa.period || "", months: [...months].sort(), costsByYm, revenueByYm, unmatched: xa.unmatched || [] }];
+}
+// Build the full year-aware store from all contributions + per-month resolutions.
+// resolutions maps ym → winning fileId for any month covered by more than one file.
+function rebuildXeroStore(contributions, resolutions = {}) {
+  const byFy = {};
+  const ensure = fy => (byFy[fy] ||= { costs: {}, revenue: {}, actualMks: [], cutoffMk: null });
+  const ymContribs = {};
+  contributions.forEach(c => c.months.forEach(ym => (ymContribs[ym] ||= []).push(c)));
+  const ymOwners = {};
+  Object.entries(ymContribs).forEach(([ym, cs]) => {
+    const owner = cs.length === 1 ? cs[0] : (cs.find(c => c.id === resolutions[ym]) || cs[cs.length - 1]);
+    ymOwners[ym] = owner.id;
+    const { fy, mk } = _ymToFyMk(ym);
+    const store = ensure(fy);
+    Object.entries(owner.costsByYm?.[ym] || {}).forEach(([acc, val]) => { (store.costs[acc] ||= {})[mk] = val; });
+    if (owner.revenueByYm?.[ym] !== undefined) store.revenue[mk] = owner.revenueByYm[ym];
+  });
+  Object.values(byFy).forEach(store => {
+    const seen = new Set();
+    Object.values(store.costs).forEach(o => Object.keys(o).forEach(mk => seen.add(mk)));
+    Object.keys(store.revenue).forEach(mk => seen.add(mk));
+    store.actualMks = _FY_ORDER.filter(mk => seen.has(mk));
+    store.cutoffMk = store.actualMks.length ? store.actualMks[store.actualMks.length - 1] : null;
+  });
+  const fy26 = byFy.FY26 || { costs: {}, revenue: {}, actualMks: [], cutoffMk: null };
+  const newest = contributions[contributions.length - 1] || {};
+  const unmatched = []; const seenU = new Set();
+  contributions.forEach(c => (c.unmatched || []).forEach(u => { if (!seenU.has(u.name)) { seenU.add(u.name); unmatched.push(u); } }));
+  return {
+    v: 2, contributions, resolutions, byFy, ymOwners,
+    files: contributions.map(c => ({ id: c.id, fileName: c.fileName, uploadedAt: c.uploadedAt, period: c.period,
+      fys: [...new Set(c.months.map(ym => _ymToFyMk(ym).fy))].sort(), months: c.months })),
+    // Back-compat FY26 mirror — every pre-existing consumer keeps reading these.
+    costs: fy26.costs, revenue: fy26.revenue, actualMks: fy26.actualMks, cutoffMk: fy26.cutoffMk,
+    unmatched, fileName: newest.fileName, uploadedAt: newest.uploadedAt,
+  };
 }
 
 
@@ -8064,40 +8212,78 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
   const [uploadError, setUploadError] = useState(null);
   const [uploadInfo,  setUploadInfo]  = useState(null); // { matched, unmatched, monthsImported }
   const [dragOver, setDragOver] = useState(false);
+  const [pendingUpload, setPendingUpload] = useState(null); // { incoming, existingContribs, conflicts, resolutions }
 
+  // Financial years that actually carry uploaded actuals (e.g. FY24 / FY25 from
+  // older files) become selectable tabs alongside the modelled FY26–FY28.
+  const BUDGETED_FYS = ["FY26", "FY27", "FY28"];
+  const uploadedFys = useMemo(() => {
+    const s = new Set();
+    (xeroActuals?.files || []).forEach(f => (f.fys || []).forEach(fy => s.add(fy)));
+    Object.keys(xeroActuals?.byFy || {}).forEach(fy => s.add(fy));
+    return s;
+  }, [xeroActuals]);
+  const histFys = useMemo(() => [...uploadedFys].filter(fy => !BUDGETED_FYS.includes(fy))
+    .sort((a, b) => Number(a.slice(2)) - Number(b.slice(2))), [uploadedFys]);
+  const fyTabs = useMemo(() => [...histFys, ...BUDGETED_FYS], [histFys]);
+  const fyLabel = useCallback(fy => _fyLabelFull(fy), []);
   const FY_LABELS = { FY26: "FY 2025–26", FY27: "FY 2026–27", FY28: "FY 2027–28" };
-  // Months with Xero actuals — sourced from upload when present, otherwise default cutoff
-  const ACTUAL_MKS = useMemo(() => getActualMksSet(xeroActuals), [xeroActuals]);
 
-  const fyMonths = useMemo(() => MONTH_SCHEDULE.filter(m => m.fy === activeFY), [activeFY]);
+  // The active FY has a modelled budget only for FY26–FY28; historical upload-only
+  // years show actuals against a blank budget.
+  const budgeted = BUDGETED_FYS.includes(activeFY);
+  // Months with actuals FOR THE ACTIVE FY (year-aware), not a single global set.
+  const ACTUAL_MKS = useMemo(() => getActualMksSetFy(activeFY, xeroActuals), [activeFY, xeroActuals]);
+
+  const fyMonths = useMemo(() => monthsForFy(activeFY), [activeFY]);
   const inflation = COST_INFLATION[activeFY] || 1;
 
-  // Get budget value for any CoA row + month
+  // Get budget value for any CoA row + month (only modelled years carry a budget).
   const getBudget = useCallback((account, mk) => {
+    if (!budgeted) return 0;
     const key = `${activeFY}|${account}|${mk}`;
     if (coaAdjustments?.[key] !== undefined) return coaAdjustments[key];
     const base = CHART_OF_ACCOUNTS.find(ac => ac.account === account)?.months[mk] || 0;
     return Math.round(base * inflation);
-  }, [activeFY, coaAdjustments, inflation]);
+  }, [activeFY, coaAdjustments, inflation, budgeted]);
 
-  // Get actual value for any CoA row + month
+  // Get actual value for any CoA row + month, from the active FY's uploaded slice.
   const getActual = useCallback((account, mk) => {
-    if (activeFY !== "FY26" || !ACTUAL_MKS.has(mk)) return null;
-    return getActualCost(account, mk, xeroActuals);
+    if (!ACTUAL_MKS.has(mk)) return null;
+    return getActualCostFy(account, mk, activeFY, xeroActuals);
   }, [activeFY, ACTUAL_MKS, xeroActuals]);
 
-  // Revenue budget from model; actuals from Xero upload (falls back to placeholder)
+  // Revenue budget from model (modelled years only); actuals from Xero upload.
   const getRevenueBudget = useCallback((mk) => {
-    const op = data.operationalFinancials.find(o => o.month === `${mk}-${activeFY === "FY26" ? (["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk)?"25":"26") : activeFY === "FY27" ? (["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk)?"26":"27") : (["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk)?"27":"28")}`);
+    if (!budgeted) return 0;
+    const yy = activeFY === "FY26" ? (["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk)?"25":"26")
+             : activeFY === "FY27" ? (["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk)?"26":"27")
+             :                       (["Jul","Aug","Sep","Oct","Nov","Dec"].includes(mk)?"27":"28");
+    const op = data.operationalFinancials.find(o => o.month === `${mk}-${yy}`);
     return op?.revenue || 0;
-  }, [activeFY, data]);
+  }, [activeFY, data, budgeted]);
 
   const getRevenueActual = useCallback((mk) => {
-    if (activeFY !== "FY26" || !ACTUAL_MKS.has(mk)) return null;
-    return getActualRevenue(mk, xeroActuals);
+    if (!ACTUAL_MKS.has(mk)) return null;
+    return getActualRevenueFy(mk, activeFY, xeroActuals);
   }, [activeFY, ACTUAL_MKS, xeroActuals]);
 
-  // Handle Xero P&L upload
+  // Commit a set of contributions (+ resolutions) as the shared actuals store.
+  const commitContribs = useCallback((contribs, resolutions) => {
+    const store = rebuildXeroStore(contribs, resolutions);
+    onUpdateXeroActuals(store);
+    const newest = contribs[contribs.length - 1];
+    setUploadInfo({
+      fileName: newest?.fileName,
+      files: contribs.length,
+      monthsImported: newest?.months?.length || 0,
+      fys: [...new Set((newest?.months || []).map(ym => _ymToFyMk(ym).fy))].sort(),
+      unmatched: newest?.unmatched?.length || 0,
+    });
+  }, [onUpdateXeroActuals]);
+
+  // Handle Xero P&L upload — parse, detect cross-file month conflicts, then either
+  // commit directly or open the resolution dialog.
   const processXeroFile = async (file) => {
     if (!file || !onUpdateXeroActuals) return;
     setUploading(true);
@@ -8106,37 +8292,49 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
     try {
       const buf = await file.arrayBuffer();
       const parsed = await parseXeroPnLXlsx(buf);
-      const payload = {
+      const incoming = {
+        id: (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : `f${Date.now()}`,
         fileName: file.name,
         uploadedAt: new Date().toISOString(),
-        costs: parsed.costs,
-        revenue: parsed.revenue,
-        actualMks: parsed.actualMks,
-        cutoffMk: parsed.cutoffMk,
+        period: parsed.period,
+        months: parsed.months,
+        costsByYm: parsed.costsByYm,
+        revenueByYm: parsed.revenueByYm,
         unmatched: parsed.unmatched,
       };
-      onUpdateXeroActuals(payload);
-      setUploadInfo({
-        matched: Object.keys(parsed.costs).length,
-        unmatched: parsed.unmatched.length,
-        monthsImported: parsed.actualMks.length,
-        cutoffMk: parsed.cutoffMk,
-      });
+      const existingContribs = contributionsOf(xeroActuals);
+      const baseResolutions = { ...(xeroActuals?.resolutions || {}) };
+      const conflicts = detectYmConflicts(incoming, existingContribs);
+      if (conflicts.length) {
+        // Pause and ask which file is the truth for each overlapping month.
+        setPendingUpload({ incoming, existingContribs, conflicts, resolutions: baseResolutions });
+      } else {
+        commitContribs([...existingContribs, incoming], baseResolutions);
+      }
     } catch (e) {
       console.error("Xero P&L parse error:", e);
       setUploadError(e.message || "Unable to parse the workbook.");
     }
     setUploading(false);
   };
-  const onXeroFileInput = (e) => { if (e.target.files[0]) processXeroFile(e.target.files[0]); };
+  const onXeroFileInput = (e) => { if (e.target.files[0]) processXeroFile(e.target.files[0]); if (e.target) e.target.value = ""; };
   const onXeroDrop = (e) => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files[0]) processXeroFile(e.dataTransfer.files[0]); };
   const clearXeroUpload = () => {
-    if (onUpdateXeroActuals && confirm("Remove uploaded Xero actuals and revert to the built-in baseline?")) {
+    if (onUpdateXeroActuals && confirm("Remove ALL uploaded Xero actuals (every file) and revert to the built-in baseline?")) {
       onUpdateXeroActuals(null);
       setUploadInfo(null);
       setUploadError(null);
+      setPendingUpload(null);
     }
   };
+  // Resolve conflicts from the dialog: apply the chosen file per month, then commit.
+  const resolvePendingUpload = (choices) => {
+    if (!pendingUpload) return;
+    const resolutions = { ...pendingUpload.resolutions, ...choices };
+    commitContribs([...pendingUpload.existingContribs, pendingUpload.incoming], resolutions);
+    setPendingUpload(null);
+  };
+  const cancelPendingUpload = () => setPendingUpload(null);
 
   // P&L structure
   const pnlSections = useMemo(() => [
@@ -8203,7 +8401,9 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
   })), [fyMonths, revTotals, dirTotals, ovhTotals]);
 
   // YTD aggregates (actuals months only)
-  const ytdMks = activeFY === "FY26" ? fyMonths.filter(m => ACTUAL_MKS.has(m.mk)) : [];
+  const ytdMks = fyMonths.filter(m => ACTUAL_MKS.has(m.mk));
+  const activeCutoffMk = ytdMks.length ? ytdMks[ytdMks.length - 1].mk : null;
+  const activeFyEndYear = 2000 + Number(activeFY.slice(2));
   const calcYTD = (getB, getA) => {
     const budget = ytdMks.reduce((s, { mk }) => s + getB(mk), 0);
     const actual = ytdMks.reduce((s, { mk }) => {
@@ -8230,6 +8430,9 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
     return pos ? "text-emerald-600" : v === 0 ? "text-slate-400" : "text-rose-600";
   };
   const varSign = v => v == null ? "" : v > 0 ? "+" : "";
+  // Budget / variance render as "—" on historical (unbudgeted) years, actual-only.
+  const fmtB   = v => budgeted ? fmtK(v) : "—";
+  const fmtVar = v => budgeted ? `${varSign(v)}${fmtK(v)}` : "—";
 
   // ── Totals row for FY columns ──────────────────────────────────────────────
   const fyTotals = useMemo(() => ["FY26","FY27","FY28"].map(fy => {
@@ -8252,16 +8455,16 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
             {xeroActuals
-              ? `Actuals from Xero upload (${xeroActuals.fileName} · through ${getActualsCutoffMk(xeroActuals)} FY26)`
+              ? `Actuals from Xero upload (${(xeroActuals.files || []).length} file${(xeroActuals.files || []).length === 1 ? "" : "s"} · years ${histFys.concat(BUDGETED_FYS.filter(f => uploadedFys.has(f))).join(", ") || "FY26"})`
               : `Actuals from Xero (Jul–${ACTUALS_CUTOFF_MK} FY26) — upload a Xero P&L below to refresh`
             } · Budget from Unit Modeler + Chart of Accounts · Variances show + = favourable
           </p>
         </div>
         <div className="flex gap-2 flex-wrap">
-          {["FY26","FY27","FY28"].map(fy => (
+          {fyTabs.map(fy => (
             <button key={fy} onClick={() => setActiveFY(fy)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${activeFY===fy ? "bg-rose-600 text-white" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`}>
-              {FY_LABELS[fy]}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${activeFY===fy ? "bg-rose-600 text-white" : uploadedFys.has(fy) && !BUDGETED_FYS.includes(fy) ? "bg-amber-100 text-amber-700 hover:bg-amber-200" : "bg-slate-100 text-slate-600 hover:bg-slate-200"}`}>
+              {fyLabel(fy)}{uploadedFys.has(fy) && !BUDGETED_FYS.includes(fy) ? " ·A" : ""}
             </button>
           ))}
         </div>
@@ -8310,11 +8513,11 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
               {uploading
                 ? "Parsing workbook…"
                 : xeroActuals
-                  ? `${xeroActuals.fileName} · ${xeroActuals.actualMks?.length || 0} months · uploaded ${new Date(xeroActuals.uploadedAt).toLocaleDateString("en-AU")}`
-                  : "Drop a Xero P&L (.xlsx) here or click to browse"
+                  ? `${(xeroActuals.files || []).length} file${(xeroActuals.files || []).length === 1 ? "" : "s"} loaded · latest: ${xeroActuals.fileName || "—"}`
+                  : "Drop a Xero P&L (.xlsx) here or click to browse — add more files to build multiple years"
               }
             </p>
-            <p className="text-[10px] text-slate-400">Months across columns (e.g. Jul 2025, Aug 2025…) · accounts down rows · Total Income row used as revenue actual</p>
+            <p className="text-[10px] text-slate-400">Months across columns (e.g. Jul 2025, Aug 2025…) · accounts down rows · Total Income row used as revenue actual · years detected from column headers</p>
           </div>
           {!uploading && (
             <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold shrink-0 ${xeroActuals ? "bg-emerald-100 text-emerald-700" : "bg-rose-100 text-rose-700"}`}>
@@ -8327,10 +8530,19 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
         )}
         {uploadInfo && !uploadError && (
           <p className="mt-2 text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
-            ✓ Imported {uploadInfo.matched} account{uploadInfo.matched === 1 ? "" : "s"} across {uploadInfo.monthsImported} month{uploadInfo.monthsImported === 1 ? "" : "s"}
-            {uploadInfo.cutoffMk ? ` (through ${uploadInfo.cutoffMk})` : ""}.
+            ✓ Imported {uploadInfo.fileName ? `“${uploadInfo.fileName}” · ` : ""}{uploadInfo.monthsImported} month{uploadInfo.monthsImported === 1 ? "" : "s"}
+            {uploadInfo.fys?.length ? ` (${uploadInfo.fys.map(fyLabel).join(", ")})` : ""}. {uploadInfo.files} file{uploadInfo.files === 1 ? "" : "s"} now loaded.
             {uploadInfo.unmatched > 0 ? ` ${uploadInfo.unmatched} row${uploadInfo.unmatched === 1 ? "" : "s"} could not be matched — see below.` : ""}
           </p>
+        )}
+        {xeroActuals?.files?.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {xeroActuals.files.map(f => (
+              <span key={f.id} className="text-[10px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">
+                {f.fileName} · {(f.fys || []).map(fyLabel).join(", ")}
+              </span>
+            ))}
+          </div>
         )}
         {xeroActuals?.unmatched?.length > 0 && (
           <details className="mt-2">
@@ -8364,7 +8576,7 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
 
       {/* ── EBITDA Chart ── */}
       <div className="bg-white rounded-xl border border-slate-100 p-5">
-        <h3 className="text-sm font-bold text-slate-700 mb-1">Monthly P&L — {FY_LABELS[activeFY]}</h3>
+        <h3 className="text-sm font-bold text-slate-700 mb-1">Monthly P&L — {fyLabel(activeFY)}{!budgeted ? " · actuals only (no budget baseline)" : ""}</h3>
         <p className="text-[10px] text-slate-400 mb-4">Revenue vs total costs with EBITDA trend · Solid = budget, markers = actuals</p>
         <div className="h-64">
           <ResponsiveContainer width="100%" height="100%">
@@ -8385,10 +8597,10 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
         </div>
       </div>
 
-      {/* ── YTD Summary (FY26 only) ── */}
-      {activeFY === "FY26" && (
+      {/* ── YTD Summary (any FY that has actuals) ── */}
+      {ACTUAL_MKS.size > 0 && (
         <div className="bg-white rounded-xl border border-slate-100 p-5">
-          <h3 className="text-sm font-bold text-slate-700 mb-3">YTD Summary — Jul–{getActualsCutoffMk(xeroActuals)} 2026 ({ACTUAL_MKS.size} Months Actual)</h3>
+          <h3 className="text-sm font-bold text-slate-700 mb-3">YTD Summary — Jul–{activeCutoffMk || "?"} {activeFyEndYear} ({ACTUAL_MKS.size} Month{ACTUAL_MKS.size === 1 ? "" : "s"} Actual){!budgeted ? " · no budget for this year" : ""}</h3>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             {[
               { label: "Revenue", ...calcYTD(getRevenueBudget, getRevenueActual), reverse: false },
@@ -8415,7 +8627,7 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
       {/* ── Full P&L Table ── */}
       <div className="bg-white rounded-xl border border-slate-100 overflow-hidden">
         <div className="px-5 py-3 bg-slate-800 text-white flex items-center justify-between">
-          <h3 className="text-sm font-bold">Detailed P&L — {FY_LABELS[activeFY]}</h3>
+          <h3 className="text-sm font-bold">Detailed P&L — {fyLabel(activeFY)}{!budgeted ? " · actuals only" : ""}</h3>
           <span className="text-[10px] text-slate-400">B = Budget · A = Actual · Var = Actual minus Budget (+ = favourable)</span>
         </div>
         <div className="overflow-x-auto">
@@ -8426,7 +8638,7 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
                 {fyMonths.map(({ mk, label }) => (
                   <th key={label} className="text-center font-semibold text-slate-500 min-w-[90px] border-l border-slate-100">
                     <div className="px-1 py-1">{label}</div>
-                    {activeFY === "FY26" && ACTUAL_MKS.has(mk) && (
+                    {ACTUAL_MKS.has(mk) && (
                       <div className="grid grid-cols-3 border-t border-slate-200 text-[9px]">
                         <span className="py-0.5 text-slate-400 border-r border-slate-200 px-1">B</span>
                         <span className="py-0.5 text-emerald-600 font-bold border-r border-slate-200 px-1">A</span>
@@ -8457,19 +8669,19 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
                       const variance = hasActual ? (actualTotal - budgetTotal) * section.sign : null;
                       return (
                         <td key={mk} className="border-l border-slate-200">
-                          {hasActual && activeFY === "FY26" && ACTUAL_MKS.has(mk) ? (
+                          {hasActual && ACTUAL_MKS.has(mk) ? (
                             <div className="grid grid-cols-3 text-[10px]">
-                              <span className="text-right px-1 py-1 font-mono text-slate-500">{fmtK(budgetTotal)}</span>
+                              <span className="text-right px-1 py-1 font-mono text-slate-500">{fmtB(budgetTotal)}</span>
                               <span className="text-right px-1 py-1 font-mono font-bold text-slate-700">{fmtK(actualTotal)}</span>
-                              <span className={`text-right px-1 py-1 font-mono font-bold ${varColor(variance)}`}>{varSign(variance)}{fmtK(variance)}</span>
+                              <span className={`text-right px-1 py-1 font-mono font-bold ${varColor(budgeted ? variance : null)}`}>{fmtVar(variance)}</span>
                             </div>
                           ) : (
-                            <div className="text-right px-2 py-1 font-mono font-semibold text-slate-600">{fmtK(budgetTotal)}</div>
+                            <div className="text-right px-2 py-1 font-mono font-semibold text-slate-600">{fmtB(budgetTotal)}</div>
                           )}
                         </td>
                       );
                     })}
-                    <td className={`px-3 py-2 text-right font-black font-mono ${section.color} bg-slate-50`}>{fmtK(fyBudgetTotal)}</td>
+                    <td className={`px-3 py-2 text-right font-black font-mono ${section.color} bg-slate-50`}>{fmtB(fyBudgetTotal)}</td>
                   </tr>,
                   /* Detail rows */
                   ...(isExpanded ? section.rows.map(row => {
@@ -8485,14 +8697,14 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
                           const variance = hasActual ? (actual - budget) * section.sign : null;
                           return (
                             <td key={mk} className="border-l border-slate-50">
-                              {hasActual && activeFY === "FY26" && ACTUAL_MKS.has(mk) ? (
+                              {hasActual && ACTUAL_MKS.has(mk) ? (
                                 <div className="grid grid-cols-3 text-[9px]">
-                                  <span className="text-right px-1 py-1 font-mono text-slate-400">{fmtK(budget)}</span>
+                                  <span className="text-right px-1 py-1 font-mono text-slate-400">{fmtB(budget)}</span>
                                   <span className="text-right px-1 py-1 font-mono font-semibold text-slate-600">{fmtK(actual)}</span>
-                                  <span className={`text-right px-1 py-1 font-mono ${varColor(variance)}`}>{varSign(variance)}{fmtK(variance)}</span>
+                                  <span className={`text-right px-1 py-1 font-mono ${varColor(budgeted ? variance : null)}`}>{fmtVar(variance)}</span>
                                 </div>
                               ) : (
-                                <div className="text-right px-2 py-1 font-mono text-slate-400">{budget > 0 ? fmtK(budget) : "—"}</div>
+                                <div className="text-right px-2 py-1 font-mono text-slate-400">{budgeted && budget > 0 ? fmtK(budget) : "—"}</div>
                               )}
                             </td>
                           );
@@ -8515,19 +8727,19 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
                   const gpPct = budget !== 0 && revTotals.find(r=>r.mk===mk) ? Math.round(budget / (revTotals.find(r=>r.mk===mk)?.budgetTotal||1) * 100) : 0;
                   return (
                     <td key={mk} className="border-l border-emerald-100">
-                      {hasActual && activeFY === "FY26" && ACTUAL_MKS.has(mk) ? (
+                      {hasActual && ACTUAL_MKS.has(mk) ? (
                         <div className="grid grid-cols-3 text-[10px]">
-                          <span className="text-right px-1 py-1.5 font-mono font-bold text-emerald-600">{fmtK(budget)}</span>
+                          <span className="text-right px-1 py-1.5 font-mono font-bold text-emerald-600">{fmtB(budget)}</span>
                           <span className="text-right px-1 py-1.5 font-mono font-black text-emerald-700">{fmtK(actual)}</span>
-                          <span className={`text-right px-1 py-1.5 font-mono font-bold ${varColor(variance)}`}>{varSign(variance)}{fmtK(variance)}</span>
+                          <span className={`text-right px-1 py-1.5 font-mono font-bold ${varColor(budgeted ? variance : null)}`}>{fmtVar(variance)}</span>
                         </div>
                       ) : (
-                        <div className="text-right px-2 py-1.5 font-mono font-bold text-emerald-600">{fmtK(budget)}</div>
+                        <div className="text-right px-2 py-1.5 font-mono font-bold text-emerald-600">{fmtB(budget)}</div>
                       )}
                     </td>
                   );
                 })}
-                <td className="px-3 py-2.5 text-right font-black text-emerald-700 bg-emerald-50">{fmtK(grossProfit.reduce((s,d)=>s+d.budget,0))}</td>
+                <td className="px-3 py-2.5 text-right font-black text-emerald-700 bg-emerald-50">{fmtB(grossProfit.reduce((s,d)=>s+d.budget,0))}</td>
               </tr>
 
               {/* EBITDA row */}
@@ -8538,30 +8750,107 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
                   const variance = hasActual ? actual - budget : null;
                   return (
                     <td key={mk} className="border-l border-indigo-100">
-                      {hasActual && activeFY === "FY26" && ACTUAL_MKS.has(mk) ? (
+                      {hasActual && ACTUAL_MKS.has(mk) ? (
                         <div className="grid grid-cols-3 text-[10px]">
-                          <span className={`text-right px-1 py-2 font-mono font-bold ${budget>=0?"text-indigo-600":"text-rose-500"}`}>{fmtK(budget)}</span>
+                          <span className={`text-right px-1 py-2 font-mono font-bold ${budget>=0?"text-indigo-600":"text-rose-500"}`}>{fmtB(budget)}</span>
                           <span className={`text-right px-1 py-2 font-mono font-black ${actual>=0?"text-indigo-700":"text-rose-600"}`}>{fmtK(actual)}</span>
-                          <span className={`text-right px-1 py-2 font-mono font-bold ${varColor(variance)}`}>{varSign(variance)}{fmtK(variance)}</span>
+                          <span className={`text-right px-1 py-2 font-mono font-bold ${varColor(budgeted ? variance : null)}`}>{fmtVar(variance)}</span>
                         </div>
                       ) : (
-                        <div className={`text-right px-2 py-2 font-mono font-black ${budget>=0?"text-indigo-600":"text-rose-600"}`}>{fmtK(budget)}</div>
+                        <div className={`text-right px-2 py-2 font-mono font-black ${budget>=0?"text-indigo-600":"text-rose-600"}`}>{fmtB(budget)}</div>
                       )}
                     </td>
                   );
                 })}
                 <td className={`px-3 py-2.5 text-right font-black font-mono bg-indigo-100 ${ebitda.reduce((s,d)=>s+d.budget,0)>=0?"text-indigo-700":"text-rose-600"}`}>
-                  {fmtK(ebitda.reduce((s,d)=>s+d.budget,0))}
+                  {fmtB(ebitda.reduce((s,d)=>s+d.budget,0))}
                 </td>
               </tr>
             </tbody>
           </table>
         </div>
         <div className="px-4 py-2 bg-slate-50 border-t text-[10px] text-slate-400 flex gap-4">
-          <span><strong>B</strong> = Budget (model + CoA) · <strong>A</strong> = Xero Actuals (Jul–{getActualsCutoffMk(xeroActuals)}) · <strong>Var</strong> = Actual minus Budget</span>
+          <span><strong>B</strong> = Budget (model + CoA) · <strong>A</strong> = Xero Actuals{activeCutoffMk ? ` (Jul–${activeCutoffMk})` : ""} · <strong>Var</strong> = Actual minus Budget</span>
           <span className="text-emerald-600">Green = favourable variance</span>
           <span className="text-rose-500">Red = unfavourable variance</span>
           <span>Click section header to expand/collapse</span>
+        </div>
+      </div>
+
+      {pendingUpload && (
+        <ConflictResolutionModal
+          pending={pendingUpload}
+          onResolve={resolvePendingUpload}
+          onCancel={cancelPendingUpload}
+        />
+      )}
+    </div>
+  );
+}
+
+// ── Conflict resolution dialog ───────────────────────────────────────────────
+// Shown when a newly-uploaded file covers one or more calendar months that an
+// already-loaded file also covers with DIFFERENT figures. The user chooses which
+// file is the truth for each overlapping month before the merge is committed.
+function ConflictResolutionModal({ pending, onResolve, onCancel }) {
+  const { incoming, existingContribs, conflicts } = pending;
+  const contribById = useMemo(() => {
+    const m = {};
+    [...existingContribs, incoming].forEach(c => { m[c.id] = c; });
+    return m;
+  }, [existingContribs, incoming]);
+  // Default each conflicting month to the incoming (newest) file.
+  const [choices, setChoices] = useState(() => {
+    const init = {};
+    conflicts.forEach(c => { init[c.ym] = incoming.id; });
+    return init;
+  });
+  const fmtA = v => `$${Math.round(v).toLocaleString()}`;
+  const fileLabel = c => c.id === "legacy" ? (c.fileName || "Previous upload") : c.fileName;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onCancel}>
+      <div className="bg-white rounded-xl shadow-2xl max-w-2xl w-full max-h-[85vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+        <div className="px-5 py-4 border-b border-slate-200 flex items-start gap-3">
+          <AlertTriangle size={20} className="text-amber-500 shrink-0 mt-0.5"/>
+          <div>
+            <h3 className="text-base font-bold text-slate-800">Overlapping months — choose the source of truth</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              “{incoming.fileName}” covers {conflicts.length} month{conflicts.length === 1 ? "" : "s"} that another loaded file
+              also reports with different figures. Pick which file’s numbers to keep for each month.
+            </p>
+          </div>
+        </div>
+        <div className="p-5 space-y-3">
+          {conflicts.map(({ ym, otherIds }) => {
+            const candidates = [incoming.id, ...otherIds];
+            return (
+              <div key={ym} className="border border-slate-200 rounded-lg p-3">
+                <p className="text-xs font-bold text-slate-700 mb-2">{_ymLabel(ym)}</p>
+                <div className="space-y-1.5">
+                  {candidates.map(id => {
+                    const c = contribById[id];
+                    if (!c) return null;
+                    const t = ymTotals(c, ym);
+                    const picked = choices[ym] === id;
+                    return (
+                      <label key={id} className={`flex items-center justify-between gap-3 px-3 py-2 rounded-lg border cursor-pointer transition-all ${picked ? "border-rose-400 bg-rose-50" : "border-slate-200 hover:bg-slate-50"}`}>
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input type="radio" name={`conflict-${ym}`} checked={picked} onChange={() => setChoices(prev => ({ ...prev, [ym]: id }))} className="accent-rose-600"/>
+                          <span className="text-xs font-medium text-slate-700 truncate">{fileLabel(c)}{id === incoming.id ? " (new)" : ""}</span>
+                        </div>
+                        <span className="text-[11px] font-mono text-slate-500 shrink-0">Rev {fmtA(t.revenue)} · Cost {fmtA(t.cost)}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+        <div className="px-5 py-4 border-t border-slate-200 flex justify-end gap-2">
+          <button onClick={onCancel} className="px-4 py-2 rounded-lg text-xs font-semibold bg-slate-100 text-slate-600 hover:bg-slate-200">Cancel upload</button>
+          <button onClick={() => onResolve(choices)} className="px-4 py-2 rounded-lg text-xs font-semibold bg-rose-600 text-white hover:bg-rose-700">Apply &amp; merge</button>
         </div>
       </div>
     </div>
