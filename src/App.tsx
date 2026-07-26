@@ -761,6 +761,46 @@ function buildBaselineData(adjustments = {}, filledHires = [], coaAdjustments = 
   };
 }
 
+// Operational rows for financial years that exist ONLY as uploaded Xero actuals
+// (FY24/FY25 etc.) — the forward model does not cover them. Revenue and payments
+// come straight from the uploaded P&L; net cashflow is revenue − payments and the
+// balance runs cumulatively from $0 (a P&L has no opening cash balance, so this is
+// a period movement, not a bank position). Shaped exactly like buildBaselineData's
+// opFin rows so the Overview can render them through the same chart/summary code.
+// `historical: true` marks them so model-only logic (planned-hire projection) skips them.
+function buildHistoricalActualRows(xeroActuals) {
+  if (!xeroActuals?.byFy) return [];
+  const modelFys = new Set(MONTH_SCHEDULE.map(m => m.fy));
+  const fys = Object.keys(xeroActuals.byFy)
+    .filter(fy => !modelFys.has(fy))
+    .sort((a, b) => Number(a.slice(2)) - Number(b.slice(2)));
+  const rows = [];
+  let balance = 0;
+  fys.forEach(fy => {
+    const store = xeroActuals.byFy[fy];
+    monthsForFy(fy).forEach(({ label, mk }) => {
+      const rev = store.revenue?.[mk];
+      const hasRev = rev !== undefined && rev !== null;
+      const costEntries = Object.values(store.costs || {});
+      const hasCost = costEntries.some(acc => acc[mk] !== undefined && acc[mk] !== null);
+      if (!hasRev && !hasCost) return; // skip months with no actual data (no fake zeros)
+      const revenue  = hasRev ? rev : 0;
+      const payments = Math.round(costEntries.reduce((s, acc) => s + (acc[mk] || 0), 0));
+      const net      = revenue - payments;
+      const opening  = balance; balance = opening + net;
+      rows.push({
+        month: label, fy, dateObj: parseDate(label),
+        revenue, baseRevenue: revenue,
+        payments, netCashflow: net,
+        openingBalance: opening, closingBalance: balance,
+        filledStaffCostDelta: 0, filledRevDelta: 0,
+        isActual: true, historical: true,
+      });
+    });
+  });
+  return rows;
+}
+
 // ─── STAFF ROLES ──────────────────────────────────────────────────────────────
 const STAFF_ROLES = [
   {id:"trainer",label:"Trainer",baseWage:85000,carAllowance:12000,phoneAllowance:1200,superRate:0.12,payrollTaxRate:0.055},
@@ -799,8 +839,16 @@ function StatsCard({title, value, trend, icon: Icon, color}) {
 }
 
 // ─── DASHBOARD OVERVIEW ───────────────────────────────────────────────────────
-function DashboardOverview({data, yearBasis, selectedYear, hiringEvents=[], appliedWage={}, anomalies=[], anomalyStatus="idle", lastScanned=null, onShowAnomalies}) {
+function DashboardOverview({data, yearBasis, selectedYear, hiringEvents=[], appliedWage={}, anomalies=[], anomalyStatus="idle", lastScanned=null, onShowAnomalies, xeroActuals=null}) {
   const {regions, units, operationalFinancials} = data;
+
+  // Prepend upload-only historical years (FY24/FY25…) so the Financial Performance
+  // chart and Cashflow Summary populate from actuals when a historical year — or
+  // All Time — is selected. Region charts stay model-only (a P&L has no unit/region
+  // split), so historical years leave them empty.
+  const opAll = useMemo(
+    () => [...buildHistoricalActualRows(xeroActuals), ...operationalFinancials],
+    [operationalFinancials, xeroActuals]);
 
   const filtered = useMemo(() => {
     let totalRevenue=0,totalUnits=0,totalBudget=0,totalPayments=0,totalNetCashflow=0,currentCash=0;
@@ -817,9 +865,10 @@ function DashboardOverview({data, yearBasis, selectedYear, hiringEvents=[], appl
       totalUnits+=rUnits; totalBudget+=rBudget;
       regionStats.push({region:r.region, totalRevenue:rRev, totalUnits:rUnits, totalBudget:rBudget});
     });
-    // Revenue, Payments, and NetCashflow come from operationalFinancials so confirmed hires are included
+    // Revenue, Payments, and NetCashflow come from opAll (model + historical actuals)
+    // so confirmed hires and uploaded prior-year actuals are both included.
     let lastDate=null;
-    operationalFinancials.forEach(op => {
+    opAll.forEach(op => {
       if (isMonthInPeriod(op.dateObj, yearBasis, selectedYear)) {
         totalRevenue+=op.revenue;
         totalPayments+=op.payments;
@@ -828,7 +877,7 @@ function DashboardOverview({data, yearBasis, selectedYear, hiringEvents=[], appl
       }
     });
     return {totalRevenue, totalUnits, totalBudget, totalPayments, totalNetCashflow, currentCash, regionStats};
-  }, [regions, units, operationalFinancials, yearBasis, selectedYear]);
+  }, [regions, units, opAll, yearBasis, selectedYear]);
 
   // Planned (unfilled) hires — shown as a projected line on the chart
   const plannedHires = useMemo(() => hiringEvents.filter(ev => !ev.filled), [hiringEvents]);
@@ -844,19 +893,24 @@ function DashboardOverview({data, yearBasis, selectedYear, hiringEvents=[], appl
     })).filter(ev => ev.si !== -1);
 
     let projBal = null;
-    return operationalFinancials.map((op,i) => {
+    return opAll.map((op) => {
       if (!isMonthInPeriod(op.dateObj, yearBasis, selectedYear)) return null;
 
-      // Compute planned hire impact for this month
+      // Planned-hire projection only applies to modelled months; use the row's
+      // index within the model schedule (not its position in opAll, which now has
+      // historical rows prepended). Historical actual rows carry no projection.
       let planCost = 0, planRev = 0;
-      plannedByIdx.forEach(ev => {
-        if (i >= ev.si) {
-          planCost += getMonthlyCost(ev.roleId) * ev.count;
-          const ma = i - ev.si;
-          const uPP = ev.roleId === "trainer" ? _getTrainerUnits(ma) : ev.roleId === "sales" ? _getSalesUnits(ma) : 0;
-          if (uPP > 0) planRev += uPP * ev.count * ev.uv;
-        }
-      });
+      if (!op.historical) {
+        const i = allMonths.indexOf(op.month);
+        plannedByIdx.forEach(ev => {
+          if (i >= ev.si) {
+            planCost += getMonthlyCost(ev.roleId) * ev.count;
+            const ma = i - ev.si;
+            const uPP = ev.roleId === "trainer" ? _getTrainerUnits(ma) : ev.roleId === "sales" ? _getSalesUnits(ma) : 0;
+            if (uPP > 0) planRev += uPP * ev.count * ev.uv;
+          }
+        });
+      }
 
       const projNet = op.netCashflow + planRev - planCost;
       if (projBal === null) projBal = op.openingBalance;
@@ -868,10 +922,10 @@ function DashboardOverview({data, yearBasis, selectedYear, hiringEvents=[], appl
         payments: op.payments,
         netCashflow: op.netCashflow,
         cashPosition: op.closingBalance,
-        projectedCash: plannedHires.length > 0 ? Math.round(projBal) : null,
+        projectedCash: (!op.historical && plannedHires.length > 0) ? Math.round(projBal) : null,
       };
     }).filter(Boolean);
-  }, [operationalFinancials, yearBasis, selectedYear, plannedHires]);
+  }, [opAll, data.months, yearBasis, selectedYear, plannedHires]);
 
   const variance = filtered.totalRevenue - filtered.totalBudget;
 
@@ -10484,11 +10538,12 @@ function Layout({children, activeTab, onTabChange, yearBasis, setYearBasis, sele
   const groups = [...new Set(NAV.map(n=>n.group))];
   const activeItem = NAV.find(n=>n.id===activeTab);
   const showYearControls = YEAR_AWARE_TABS.has(activeTab);
-  // A historical (upload-only) period is selected on a forward-model page. Only
-  // the P&L vs Budget page has the actuals for those years; everything else is
-  // budget/cashflow/projection driven and has nothing before FY 2025-26.
+  // A historical (upload-only) period is selected on a forward-model page. The
+  // Overview shows revenue/cash-flow actuals and P&L vs Budget shows the full
+  // statement; the remaining pages are budget/projection/unit driven and have
+  // nothing before FY 2025-26, so they get the empty-state banner.
   const historicalSelected = historicalYears.includes(selectedYear);
-  const showHistoricalBanner = historicalSelected && activeTab !== "pnl";
+  const showHistoricalBanner = historicalSelected && activeTab !== "pnl" && activeTab !== "dashboard";
 
   return (
     <div className="flex h-screen bg-slate-50 overflow-hidden" style={{fontFamily:"'DM Sans', system-ui, sans-serif"}}>
@@ -10587,9 +10642,9 @@ function Layout({children, activeTab, onTabChange, yearBasis, setYearBasis, sele
             <div className="mb-5 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-amber-800">
               <AlertTriangle size={16} className="mt-0.5 shrink-0 text-amber-500"/>
               <p className="text-xs">
-                <strong>{selectedYear} is a historical, actuals-only period.</strong> This page is budget / cash-flow / projection based and
-                the model has no data before FY 2025-26, so figures here will be empty. Open <strong>P&amp;L vs Budget</strong> to see the
-                uploaded Xero actuals for {selectedYear}.
+                <strong>{selectedYear} is a historical, actuals-only period.</strong> This page is budget / projection / unit driven and
+                the model has no data before FY 2025-26, so figures here will be empty. See <strong>Overview</strong> (revenue &amp; cash-flow
+                actuals) or <strong>P&amp;L vs Budget</strong> (full statement) for the uploaded actuals for {selectedYear}.
               </p>
             </div>
           )}
@@ -11230,7 +11285,7 @@ export default function App() {
       isAdmin={isAdmin}
       onLogout={handleLogout}
     >
-      {activeTab==="dashboard" && <DashboardOverview {...props} hiringEvents={hiringEvents} appliedWage={appliedWage} anomalies={anomalies} anomalyStatus={anomalyStatus} lastScanned={lastScanned} onShowAnomalies={()=>setActiveTab("aianalytics")}/>}
+      {activeTab==="dashboard" && <DashboardOverview {...props} hiringEvents={hiringEvents} appliedWage={appliedWage} anomalies={anomalies} anomalyStatus={anomalyStatus} lastScanned={lastScanned} onShowAnomalies={()=>setActiveTab("aianalytics")} xeroActuals={xeroActuals}/>}
       {activeTab==="regions"   && <RegionalAnalysis {...props}/>}
       {activeTab==="cashflow"  && <div className="space-y-5"><WageForecastPanel data={data} {...wageProps}/><CpiForecastPanel data={data} {...cpiProps}/><CashFlowForecastView data={data}/></div>}
       {activeTab==="pnl"       && <BudgetActualsPnLView data={data} coaAdjustments={coaAdjustments} xeroActuals={xeroActuals} onUpdateXeroActuals={handleUpdateXeroActuals} isAdmin={isAdmin} selectedYear={selectedYear} yearBasis={yearBasis}/>}
