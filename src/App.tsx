@@ -305,6 +305,12 @@ const CHART_OF_ACCOUNTS = [
   {section:"Overheads",account:"Interest Expense",months:{Jul:603,Aug:603,Sep:603,Oct:603,Nov:1,Dec:3,Jan:0,Feb:518,Mar:130,Apr:130,May:130,Jun:130}},
   {section:"Overheads",account:"Refunds",months:{Jul:1453,Aug:1453,Sep:1453,Oct:1453,Nov:0,Dec:938,Jan:325,Feb:0,Mar:316,Apr:316,May:316,Jun:316}},
   {section:"Overheads",account:"Staff Amenities",months:{Jul:167,Aug:167,Sep:167,Oct:167,Nov:189,Dec:12,Jan:0,Feb:0,Mar:50,Apr:50,May:50,Jun:50}},
+  // Catch-all for uploaded Xero P&L rows whose account name isn't in the alias
+  // map. Its budget is zero (it's actuals-only), but keeping it in the statement
+  // means unmatched expenses are still added to Total Costs / EBITDA / cash flow
+  // instead of being silently dropped. Map accounts into ACCOUNT_ALIASES to move
+  // them out of this line into their own row.
+  {section:"Overheads",account:"Other / Unmapped Xero Expenses",months:{Jul:0,Aug:0,Sep:0,Oct:0,Nov:0,Dec:0,Jan:0,Feb:0,Mar:0,Apr:0,May:0,Jun:0}},
   {section:"Overheads",account:"Marketing",months:{Jul:1000,Aug:1000,Sep:1000,Oct:1000,Nov:1000,Dec:1000,Jan:1000,Feb:1000,Mar:1000,Apr:1000,May:1000,Jun:1000}},
   {section:"Overheads",account:"Loan to Blocksure",months:{Jul:8000,Aug:8000,Sep:8000,Oct:8000,Nov:8000,Dec:8000,Jan:8000,Feb:8000,Mar:8000,Apr:8000,May:8000,Jun:8000}},
   // One-off loan outflows (cash out). Mark Link: $150k drawn 1-Apr-2026; Nathan Baratta: $50k drawn 1-Mar-2026.
@@ -7987,9 +7993,29 @@ const ACCOUNT_ALIASES = {
 };
 const REVENUE_ROW_ALIASES = ["total income", "total revenue", "total trading income", "total operating income"];
 const INCOME_SECTION_HEADERS = ["income", "revenue", "trading income", "operating income"];
+// Bucket that collects any uploaded expense row whose account isn't in the alias
+// map, so its value is still counted rather than dropped. Must exactly match the
+// catch-all account added to CHART_OF_ACCOUNTS.
+const UNMAPPED_EXPENSE_ACCOUNT = "Other / Unmapped Xero Expenses";
 
 function _normLabel(s) {
   return String(s ?? "").toLowerCase().replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+}
+
+// Xero cells are usually raw numbers, but exports can also carry formatted
+// accounting strings ("1,234.50", "$1,234", "(500)" for negatives). Number()
+// returns NaN for those, which silently discarded valid figures — parse them
+// explicitly so uploaded values are never lost.
+function _parseFinancialCell(cell) {
+  if (cell == null || cell === "") return null;
+  if (typeof cell === "number") return Number.isFinite(cell) ? cell : null;
+  let s = String(cell).trim();
+  if (!s || s === "-" || s === "—") return null;
+  const negative = /^\(.*\)$/.test(s);          // (500) → −500
+  s = s.replace(/[()$£€%,\s]/g, "");
+  const value = Number(s);
+  if (!Number.isFinite(value)) return null;
+  return negative ? -Math.abs(value) : value;
 }
 function _matchAccountName(label) {
   const norm = _normLabel(label);
@@ -8123,8 +8149,8 @@ async function parseXeroPnLXlsx(arrayBuffer) {
     // Total Income / Revenue → revenue actuals
     if (REVENUE_ROW_ALIASES.some(a => lower === a || lower.startsWith(a))) {
       monthCols.forEach(mc => {
-        const v = Number(r[mc.idx]);
-        if (!isNaN(v) && v !== 0) revenueByYm[mc.ym] = v;
+        const v = _parseFinancialCell(r[mc.idx]);
+        if (v !== null && v !== 0) revenueByYm[mc.ym] = v;
       });
       inIncome = false; continue;
     }
@@ -8139,10 +8165,8 @@ async function parseXeroPnLXlsx(arrayBuffer) {
     const rowVals = {};   // ym → number
     let hasAny = false;
     monthCols.forEach(mc => {
-      const cell = r[mc.idx];
-      if (cell == null || cell === "") return;
-      const v = Number(cell);
-      if (!isNaN(v)) {
+      const v = _parseFinancialCell(r[mc.idx]);
+      if (v !== null) {
         rowVals[mc.ym] = v;
         if (v !== 0) hasAny = true;
       }
@@ -8154,15 +8178,17 @@ async function parseXeroPnLXlsx(arrayBuffer) {
         incomeAcc[mc.ym] = (incomeAcc[mc.ym] || 0) + (rowVals[mc.ym] || 0);
       });
     } else {
-      const canonical = _matchAccountName(label);
-      if (canonical) {
-        monthCols.forEach(mc => {
-          if (rowVals[mc.ym] !== undefined) {
-            const bucket = (costsByYm[mc.ym] ||= {});
-            bucket[canonical] = (bucket[canonical] || 0) + rowVals[mc.ym];
-          }
-        });
-      } else if (hasAny) {
+      // Route to the mapped account, or the catch-all bucket. Either way the
+      // value is added to costs so it's counted; unmatched rows are ALSO recorded
+      // by name so the user can map them for cleaner per-line reporting.
+      const target = _matchAccountName(label) || UNMAPPED_EXPENSE_ACCOUNT;
+      monthCols.forEach(mc => {
+        if (rowVals[mc.ym] !== undefined) {
+          const bucket = (costsByYm[mc.ym] ||= {});
+          bucket[target] = (bucket[target] || 0) + rowVals[mc.ym];
+        }
+      });
+      if (target === UNMAPPED_EXPENSE_ACCOUNT && hasAny) {
         unmatched.push({ name: label, values: rowVals });
       }
     }
@@ -8593,7 +8619,7 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
           <p className="mt-2 text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">
             ✓ Imported {uploadInfo.fileName ? `“${uploadInfo.fileName}” · ` : ""}{uploadInfo.monthsImported} month{uploadInfo.monthsImported === 1 ? "" : "s"}
             {uploadInfo.fys?.length ? ` (${uploadInfo.fys.map(fyLabel).join(", ")})` : ""}. {uploadInfo.files} file{uploadInfo.files === 1 ? "" : "s"} now loaded.
-            {uploadInfo.unmatched > 0 ? ` ${uploadInfo.unmatched} row${uploadInfo.unmatched === 1 ? "" : "s"} could not be matched — see below.` : ""}
+            {uploadInfo.unmatched > 0 ? ` ${uploadInfo.unmatched} row${uploadInfo.unmatched === 1 ? "" : "s"} weren’t recognised — their values are counted under “Other / Unmapped Xero Expenses” (listed below to map).` : ""}
           </p>
         )}
         {xeroActuals?.files?.length > 0 && (
@@ -8608,7 +8634,7 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
         {xeroActuals?.unmatched?.length > 0 && (
           <details className="mt-2">
             <summary className="text-xs font-semibold text-amber-700 cursor-pointer bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-lg">
-              ⚠ {xeroActuals.unmatched.length} unmatched Xero account{xeroActuals.unmatched.length === 1 ? "" : "s"} (skipped — add aliases or rename in Xero)
+              ⚠ {xeroActuals.unmatched.length} unmatched Xero account{xeroActuals.unmatched.length === 1 ? "" : "s"} (counted in “Other / Unmapped Xero Expenses” — map for cleaner per-line reporting)
             </summary>
             <ul className="mt-2 text-[11px] text-slate-600 space-y-0.5 pl-3">
               {xeroActuals.unmatched.slice(0, 30).map((u, idx) => (
