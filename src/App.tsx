@@ -8204,7 +8204,7 @@ function rebuildXeroStore(contributions, resolutions = {}) {
 }
 
 
-function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroActuals, isAdmin }) {
+function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroActuals, isAdmin, selectedYear = "All", yearBasis = "financial" }) {
   const [activeFY,    setActiveFY]    = useState("FY26");
   const [viewMode,    setViewMode]    = useState("monthly"); // monthly | ytd | full_year
   const [expandedSections, setExpandedSections] = useState({ "Direct Costs": true, "Overheads": true });
@@ -8228,6 +8228,13 @@ function BudgetActualsPnLView({ data, coaAdjustments, xeroActuals, onUpdateXeroA
   const fyTabs = useMemo(() => [...histFys, ...BUDGETED_FYS], [histFys]);
   const fyLabel = useCallback(fy => _fyLabelFull(fy), []);
   const FY_LABELS = { FY26: "FY 2025–26", FY27: "FY 2026–27", FY28: "FY 2027–28" };
+
+  // Follow the global year selector when it names a financial year this page shows
+  // (so picking "FY 2023-24" up top opens that tab here — the one page with the
+  // historical actuals). Calendar basis / "All" leave the local tab choice alone.
+  useEffect(() => {
+    if (yearBasis === "financial" && fyTabs.includes(selectedYear)) setActiveFY(selectedYear);
+  }, [selectedYear, yearBasis, fyTabs]);
 
   // The active FY has a modelled budget only for FY26–FY28; historical upload-only
   // years show actuals against a blank budget.
@@ -10473,10 +10480,15 @@ const GROUP_COLORS = {Analytics:"bg-blue-600", Planning:"bg-emerald-600", Source
 // showing buttons that look broken.
 const YEAR_AWARE_TABS = new Set(["dashboard", "regions", "expenses", "modeler", "staff", "crm", "data", "staffing"]);
 
-function Layout({children, activeTab, onTabChange, yearBasis, setYearBasis, selectedYear, setSelectedYear, availableYears, onReset, supaStatus, currentUser, isAdmin, onLogout}) {
+function Layout({children, activeTab, onTabChange, yearBasis, setYearBasis, selectedYear, setSelectedYear, availableYears, historicalYears = [], onReset, supaStatus, currentUser, isAdmin, onLogout}) {
   const groups = [...new Set(NAV.map(n=>n.group))];
   const activeItem = NAV.find(n=>n.id===activeTab);
   const showYearControls = YEAR_AWARE_TABS.has(activeTab);
+  // A historical (upload-only) period is selected on a forward-model page. Only
+  // the P&L vs Budget page has the actuals for those years; everything else is
+  // budget/cashflow/projection driven and has nothing before FY 2025-26.
+  const historicalSelected = historicalYears.includes(selectedYear);
+  const showHistoricalBanner = historicalSelected && activeTab !== "pnl";
 
   return (
     <div className="flex h-screen bg-slate-50 overflow-hidden" style={{fontFamily:"'DM Sans', system-ui, sans-serif"}}>
@@ -10570,7 +10582,19 @@ function Layout({children, activeTab, onTabChange, yearBasis, setYearBasis, sele
             </div>
           )}
         </header>
-        <div className="flex-1 overflow-y-auto p-6">{children}</div>
+        <div className="flex-1 overflow-y-auto p-6">
+          {showHistoricalBanner && (
+            <div className="mb-5 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-amber-800">
+              <AlertTriangle size={16} className="mt-0.5 shrink-0 text-amber-500"/>
+              <p className="text-xs">
+                <strong>{selectedYear} is a historical, actuals-only period.</strong> This page is budget / cash-flow / projection based and
+                the model has no data before FY 2025-26, so figures here will be empty. Open <strong>P&amp;L vs Budget</strong> to see the
+                uploaded Xero actuals for {selectedYear}.
+              </p>
+            </div>
+          )}
+          {children}
+        </div>
       </main>
     </div>
   );
@@ -10837,14 +10861,36 @@ export default function App() {
   const filledHires = useMemo(() => hiringEvents.filter(ev => ev.filled), [hiringEvents]);
   const data = useMemo(() => buildBaselineData(unitAdjustments, filledHires, coaAdjustments, peopleOverrides, appliedWage, appliedCpi, xeroActuals), [unitAdjustments, filledHires, coaAdjustments, peopleOverrides, appliedWage, appliedCpi, xeroActuals]);
 
-  const availableYears = useMemo(() => {
+  // Periods that exist only as uploaded Xero actuals (e.g. FY24 / FY25 and their
+  // calendar years) — the forward model does not cover them, so they are surfaced
+  // separately and merged into the global year selector as actuals-only periods.
+  const uploadedPeriods = useMemo(() => {
+    const fys = new Set(); const cys = new Set();
+    Object.keys(xeroActuals?.byFy || {}).forEach(fy => fys.add(fy));
+    (xeroActuals?.files || []).forEach(f => (f.months || []).forEach(ym => cys.add(ym.slice(0, 4))));
+    return { fys: [...fys], cys: [...cys] };
+  }, [xeroActuals]);
+
+  // Years the forward model actually covers (FY26–FY28 / their calendar years).
+  const modelYears = useMemo(() => {
     const s = new Set();
     data.months.forEach(m => {
       const d = parseDate(m);
-      s.add(yearBasis==="calendar" ? getCalendarYear(d) : getFinancialYear(d));
+      s.add(yearBasis === "calendar" ? getCalendarYear(d) : getFinancialYear(d));
     });
-    return [...s].sort();
+    return s;
   }, [data.months, yearBasis]);
+
+  const availableYears = useMemo(() => {
+    const s = new Set(modelYears);
+    (yearBasis === "calendar" ? uploadedPeriods.cys : uploadedPeriods.fys).forEach(y => s.add(y));
+    return [...s].sort();
+  }, [modelYears, yearBasis, uploadedPeriods]);
+
+  // Selectable years that carry ONLY historical actuals (no budget/cashflow model).
+  const historicalYears = useMemo(
+    () => availableYears.filter(y => y !== "All" && !modelYears.has(y)),
+    [availableYears, modelYears]);
 
   // ── Auth handlers ──────────────────────────────────────────────────────────
   const handleLogin = async (user, token, mustChange) => {
@@ -11177,6 +11223,7 @@ export default function App() {
       yearBasis={yearBasis} setYearBasis={setYearBasis}
       selectedYear={selectedYear} setSelectedYear={setSelectedYear}
       availableYears={availableYears}
+      historicalYears={historicalYears}
       onReset={handleReset}
       supaStatus={supaStatus}
       currentUser={currentUser}
@@ -11186,7 +11233,7 @@ export default function App() {
       {activeTab==="dashboard" && <DashboardOverview {...props} hiringEvents={hiringEvents} appliedWage={appliedWage} anomalies={anomalies} anomalyStatus={anomalyStatus} lastScanned={lastScanned} onShowAnomalies={()=>setActiveTab("aianalytics")}/>}
       {activeTab==="regions"   && <RegionalAnalysis {...props}/>}
       {activeTab==="cashflow"  && <div className="space-y-5"><WageForecastPanel data={data} {...wageProps}/><CpiForecastPanel data={data} {...cpiProps}/><CashFlowForecastView data={data}/></div>}
-      {activeTab==="pnl"       && <BudgetActualsPnLView data={data} coaAdjustments={coaAdjustments} xeroActuals={xeroActuals} onUpdateXeroActuals={handleUpdateXeroActuals} isAdmin={isAdmin}/>}
+      {activeTab==="pnl"       && <BudgetActualsPnLView data={data} coaAdjustments={coaAdjustments} xeroActuals={xeroActuals} onUpdateXeroActuals={handleUpdateXeroActuals} isAdmin={isAdmin} selectedYear={selectedYear} yearBasis={yearBasis}/>}
       {activeTab==="expenses"  && <ExpensesView {...props} setYearBasis={setYearBasis} setSelectedYear={setSelectedYear} coaAdjustments={coaAdjustments} onUpdateCoa={handleUpdateCoa} onSaveCoa={handleSaveCoa} saving={saving} filledHires={filledHires} xeroActuals={xeroActuals}/>}
       {activeTab==="modeler"   && <UnitModeler {...props} onUpdateUnits={handleUpdateUnits} onSave={handleSaveAdjustments} saving={saving}/>}
       {activeTab==="staffing"  && <div className="space-y-5"><WageForecastPanel data={data} {...wageProps}/><StaffingView peopleOverrides={peopleOverrides} onUpdatePeople={handleUpdatePeople} onSavePeople={handleSavePeople} saving={saving} hiringEvents={hiringEvents} yearBasis={yearBasis} selectedYear={selectedYear} setYearBasis={setYearBasis} setSelectedYear={setSelectedYear}/></div>}
